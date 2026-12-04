@@ -1,14 +1,14 @@
 [project]
 name = "sockwave"
-version = "0.1.0"
-description = "A lightweight TCP proxy and relay"
+version = "0.1.1"
+description = "A lightweight TCP relay"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.13"
 authors = [
     { name = "Amir Shavit" },
 ]
-keywords = ["tcp", "proxy", "relay", "tunneling", "networking"]
+keywords = ["tcp", "relay", "proxy", "tunneling", "networking"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -18,6 +18,10 @@ classifiers = [
     "Topic :: Internet",
     "Topic :: System :: Networking",
 ]
+
+[project.urls]
+Repository = "https://github.com/amirshavit/sockwave"
+"Bug Tracker" = "https://github.com/amirshavit/sockwave/issues"
 
 [project.scripts]
 sockwave = "sockwave.cli:cli"

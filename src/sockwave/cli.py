@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import logging
 import secrets
 import ssl
@@ -16,6 +17,8 @@ MAX_MESSAGE = 64
 RETRY_MIN = 1
 RETRY_MAX = 30
 MIN_KEY_BYTES = 16
+DEFAULT_PORT = 2507
+LOOPBACK = "127.0.0.1"
 
 log = logging.getLogger("sockwave")
 connectors: dict[bytes, "StreamWriter"] = {}
@@ -129,18 +132,60 @@ async def open_connection(host: str, port: int):
     return reader, StreamWriter(protocol)
 
 
-def addr(text: str) -> tuple[str, int]:
-    host, sep, port = text.rpartition(":")
-    host = host.strip("[]")
-    if not sep or not host:
-        raise ValueError(f"invalid address: {text}")
+def parse_port(text: str) -> int:
+    if not (text.isascii() and text.isdigit()) or not 1 <= int(text) <= 65535:
+        raise ValueError(f"invalid port: {text!r}")
+    return int(text)
+
+
+def check_ipv6(host: str) -> str:
     try:
-        port = int(port)
-    except ValueError as e:
-        raise ValueError(f"invalid port: {port}") from e
-    if not 0 <= port <= 65535:
-        raise ValueError(f"invalid port: {port}")
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        raise ValueError(f"invalid IPv6 address: {host!r}") from None
+    return host
+
+
+def addr(
+    text: str, default_port: int | None = None, default_host: str = LOOPBACK
+) -> tuple[str, int]:
+    text = text.strip()
+    if not text:
+        raise ValueError("empty address")
+
+    if text.startswith("["):
+        host, bracket, rest = text[1:].partition("]")
+        if not bracket:
+            raise ValueError(f"invalid address (missing ']'): {text}")
+        check_ipv6(host)
+        if not rest:
+            port = None
+        elif rest.startswith(":"):
+            port = parse_port(rest[1:])
+        else:
+            raise ValueError(f"invalid address: {text}")
+    elif text.count(":") > 1:
+        host, port = check_ipv6(text), None
+    elif ":" in text:
+        host, _, port_text = text.partition(":")
+        if not host:
+            raise ValueError(f"invalid address (missing host): {text}")
+        port = parse_port(port_text)
+    elif text.isascii() and text.isdigit():
+        host, port = default_host, parse_port(text)
+    else:
+        host, port = text, None
+
+    if port is None:
+        if default_port is None:
+            raise ValueError(f"missing port in address: {text}")
+        port = default_port
     return host, port
+
+
+def fmt(endpoint: tuple[str, int]) -> str:
+    host, port = endpoint
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def close(*conns):
@@ -258,16 +303,13 @@ async def tunnel(local, remote):
     (lr, lw), (rr, rw) = local, remote
 
     async def up():
-        try:
-            while data := await lr.read(CHUNK):
-                log.debug("UP: %d bytes", len(data))
-                rw.write(len(data).to_bytes(2, "big") + data)
-                await rw.drain()
-            log.info("UP: local EOF")
-            rw.write(b"\0\0")
+        while data := await lr.read(CHUNK):
+            log.debug("UP: %d bytes", len(data))
+            rw.write(len(data).to_bytes(2, "big") + data)
             await rw.drain()
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            raise
+        log.info("UP: local EOF")
+        rw.write(b"\0\0")
+        await rw.drain()
 
     async def down(up_task: asyncio.Task):
         try:
@@ -491,36 +533,29 @@ async def relay_handler(r, w):
 
 async def run_relay(bind: tuple[str, int]):
     server = await asyncio.start_server(relay_handler, *bind)
-    log.info("relay listening on %s:%d", *bind)
+    log.info("relay listening on %s", fmt(bind))
 
     async with server:
         await server.serve_forever()
 
 
-async def run_connect(target: tuple[str, int], relay: tuple[str, int], key: str):
+async def notify_fail(relay: tuple[str, int], kid: bytes, cid: bytes, tag: str):
+    conn = None
+    try:
+        conn = await request(relay, Message.FAIL, kid + cid)
+        await response(conn[0])
+    except Exception as e:
+        log.warning("[%s] fail notice failed: %r", tag, e)
+    finally:
+        close(conn)
+
+
+async def serve(relay: tuple[str, int], key: str, handler):
     check_key(key)
 
     kid = digest(b"id", key)
     tasks: set[asyncio.Task] = set()
     delay = RETRY_MIN
-
-    async def handle(cid: bytes):
-        tag = cid.hex()[:8]
-        try:
-            local = await open_connection(*target)
-        except OSError as e:
-            log.warning("[%s] cannot reach target %s:%d: %r", tag, *target, e)
-            conn = None
-            try:
-                conn = await request(relay, Message.FAIL, kid + cid)
-                await response(conn[0])
-            except Exception as e2:
-                log.warning("[%s] fail notice failed: %r", tag, e2)
-            finally:
-                close(conn)
-            return
-
-        await bridge(local, relay, Message.DATA, kid + cid, key)
 
     async def heartbeat(w, pong: asyncio.Event):
         while True:
@@ -542,7 +577,7 @@ async def run_connect(target: tuple[str, int], relay: tuple[str, int], key: str)
                 continue
             if msg != Message.REQUEST or len(payload) != 8:
                 raise ValueError(f"invalid control message: {msg.name}")
-            task = asyncio.create_task(handle(payload))
+            task = asyncio.create_task(handler(payload))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
 
@@ -551,7 +586,7 @@ async def run_connect(target: tuple[str, int], relay: tuple[str, int], key: str)
         try:
             conn = await request(relay, Message.CONTROL, kid)
             await response(conn[0])
-            log.info("connected to relay %s:%d", *relay)
+            log.info("connected to relay %s", fmt(relay))
             delay = RETRY_MIN
 
             pong = asyncio.Event()
@@ -572,6 +607,25 @@ async def run_connect(target: tuple[str, int], relay: tuple[str, int], key: str)
         delay = min(delay * 2, RETRY_MAX)
 
 
+async def run_connect(target: tuple[str, int], relay: tuple[str, int], key: str):
+    check_key(key)
+
+    kid = digest(b"id", key)
+
+    async def handle(cid: bytes):
+        tag = cid.hex()[:8]
+        try:
+            local = await open_connection(*target)
+        except OSError as e:
+            log.warning("[%s] cannot reach target %s: %r", tag, fmt(target), e)
+            await notify_fail(relay, kid, cid, tag)
+            return
+
+        await bridge(local, relay, Message.DATA, kid + cid, key)
+
+    await serve(relay, key, handle)
+
+
 async def run_listen(local: tuple[str, int], relay: tuple[str, int], key: str):
     check_key(key)
 
@@ -583,7 +637,7 @@ async def run_listen(local: tuple[str, int], relay: tuple[str, int], key: str):
         await bridge((r, w), relay, Message.OPEN, kid, key)
 
     server = await asyncio.start_server(handle, *local)
-    log.info("listening on %s:%d", *local)
+    log.info("listening on %s", fmt(local))
 
     async with server:
         await server.serve_forever()
@@ -595,21 +649,21 @@ async def main():
             print(secrets.token_urlsafe(32))
 
         case ["relay", bind]:
-            await run_relay(addr(bind))
+            await run_relay(addr(bind, DEFAULT_PORT))
 
         case ["connect", target, "through", relay, "key", key] if key:
-            await run_connect(addr(target), addr(relay), key)
+            await run_connect(addr(target), addr(relay, DEFAULT_PORT), key)
 
         case ["listen", local, "through", relay, "key", key] if key:
-            await run_listen(addr(local), addr(relay), key)
+            await run_listen(addr(local), addr(relay, DEFAULT_PORT), key)
 
         case _:
             sys.exit(
                 "usage:\n"
                 "  sockwave keygen\n"
-                "  sockwave relay HOST:PORT\n"
-                "  sockwave connect HOST:PORT through HOST:PORT key KEY\n"
-                "  sockwave listen HOST:PORT through HOST:PORT key KEY"
+                "  sockwave relay ADDR[:PORT]\n"
+                "  sockwave connect [ADDR:]PORT through ADDR[:PORT] key KEY\n"
+                "  sockwave listen  [ADDR:]PORT through ADDR[:PORT] key KEY\n"
             )
 
 

@@ -1,6 +1,6 @@
 # sockwave
 
-Expose a TCP service through a relay, with end-to-end encryption. Single file, zero dependencies, pure `asyncio`.
+Expose a TCP service through a relay, with end-to-end encryption. Single file, zero dependencies.
 
 Run a tiny relay on any public host, and sockwave lets you reach a service behind NAT or a firewall (SSH, a database, a web app) without opening inbound ports. The relay only forwards bytes. It never sees your traffic in the clear.
 
@@ -20,9 +20,9 @@ Python 3.13+ (for TLS-PSK support in `ssl`) and optionally [uv](https://docs.ast
 
 ```
 uvx sockwave keygen
-uvx sockwave relay HOST:PORT
-uvx sockwave connect HOST:PORT through HOST:PORT key KEY
-uvx sockwave listen  HOST:PORT through HOST:PORT key KEY
+uvx sockwave relay ADDR[:PORT]
+uvx sockwave connect [ADDR:]PORT through ADDR[:PORT] key KEY
+uvx sockwave listen  [ADDR:]PORT through ADDR[:PORT] key KEY
 ```
 
 Example: reach SSH on a machine behind NAT.
@@ -30,14 +30,14 @@ Example: reach SSH on a machine behind NAT.
 ```sh
 # 0. Generate a shared key: KEY=$(uvx sockwave keygen)
 
-# 1. On a public host: run the relay
-uvx sockwave relay 0.0.0.0:9000
+# 1. On a public host: run the relay (default port is 2507)
+uvx sockwave relay 0.0.0.0
 
 # 2. On the machine with the service: publish it
-uvx sockwave connect 127.0.0.1:22 through relay.example.com:9000 key "$KEY"
+uvx sockwave connect 22 through relay.example.com key "$KEY"
 
 # 3. On your laptop: listen locally
-uvx sockwave listen 127.0.0.1:2222 through relay.example.com:9000 key "$KEY"
+uvx sockwave listen 2222 through relay.example.com key "$KEY"
 
 ssh -p 2222 localhost
 ```
@@ -50,6 +50,15 @@ uvx sockwave keygen
 
 Keys must be random (at least 128 bits), so use `keygen` rather than choosing your own.
 
+## Free public relay
+
+A free relay is running at 141.147.110.93, with no guarantees (no uptime, no support). 
+
+```sh
+vx sockwave connect 22 through 141.147.110.93 key "$KEY"
+uvx sockwave listen 2222 through 141.147.110.93 key "$KEY"
+```
+
 ## How it works
 
 1. `connect` registers with the relay under an ID derived from the key.
@@ -59,4 +68,4 @@ Keys must be random (at least 128 bits), so use `keygen` rather than choosing yo
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT.
